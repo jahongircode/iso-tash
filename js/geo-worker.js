@@ -800,7 +800,7 @@ window.TPM_GEO_WORKER = function () {
     if (ny < -0.01) { nx = -nx; ny = -ny; nz = -nz; pts3 = pts3.slice().reverse(); }
     const base = G.vc;
     const sh = 0.85 + 0.15 * ny;
-    for (const p of pts3) G.v(p[0], p[1], p[2], nx, ny, nz, clamp(col[0] * sh), clamp(col[1] * sh), clamp(col[2] * sh), a, -1, -1);
+    for (const p of pts3) G.v(p[0], p[1], p[2], nx, ny, nz, clamp(col[0] * sh), clamp(col[1] * sh), clamp(col[2] * sh), a, wuv ? wuv[0] : -1, wuv ? wuv[1] : -1);
     for (let i = 1; i < pts3.length - 1; i++) G.tri(base, base + i, base + i + 1);
   }
   // Сблокированные здания (стоят вплотную, общие вершины контура) — один дом или квартал из корпусов:
@@ -830,6 +830,7 @@ window.TPM_GEO_WORKER = function () {
       let rep = g[0], best = -1; for (const i of g) { const a = area(BL[i].fp); if (a > best) { best = a; rep = i; } }
       const R = BL[rep];
       for (const i of g) {
+        BL[i].sid = rep;
         if (i === rep) continue;
         const b = BL[i];
         b.wall = shade(R.wall, 0.97 + (hash(i, 7) % 7) / 100);
@@ -837,14 +838,16 @@ window.TPM_GEO_WORKER = function () {
       }
     }
   }
-  function building(G, fp, h, mh, roof, rh, wall, rcol, kind, id) {
+  function building(G, fp, h, mh, roof, rh, wall, rcol, kind, id, sid = id) {
     if (roof === 7) { bowl(G, fp, h, wall, id); return; }
     const n = fp.length / 2;
     let A = 0; for (let i = 0; i < n; i++) { const j = (i + 1) % n; A += fp[i * 2] * fp[j * 2 + 1] - fp[j * 2] * fp[i * 2 + 1]; }
     const sgn = A > 0 ? 1 : -1;
     // на склоне стены уходят до нижней точки земли под домом (цоколь), иначе угол висит в воздухе
     const mb = mh > 0 || typeof G.off !== "number" ? mh : Math.min(0, footMin(fp) - G.off) - 0.3;
-    const wr = (wall >> 16) & 255, wg = (wall >> 8) & 255, wb = wall & 255;
+    let wr = (wall >> 16) & 255, wg = (wall >> 8) & 255, wb = wall & 255;
+    const st = styleOf(fp, n, h, mh, Math.abs(A) / 2, kind, id, sid);
+    if (st && st.wall) { const k = 0.95 + (st.own >>> 3) % 9 / 100; wr = clamp(st.wall[0] * k); wg = clamp(st.wall[1] * k); wb = clamp(st.wall[2] * k); }
     const rr = (rcol >> 16) & 255, rg = (rcol >> 8) & 255, rb = rcol & 255;
     const winA = kind === 4 || kind === 9 || kind === 7 || h < 2.9 ? 255 : (id % 250); // 255 — без окон
     const eaves = roof === 0 || roof === 4 || roof === 5 ? h : h;
@@ -867,7 +870,7 @@ window.TPM_GEO_WORKER = function () {
       u += L;
     }
     const RC2 = [rr, rg, rb], Aabs = Math.abs(A) / 2;
-    if (DETAIL) facadeDetail(G, fp, n, h, mh, mb, roof, sgn, Aabs, [wr, wg, wb], kind, id);
+    if (DETAIL && st) facadeDetail(G, fp, n, h, mb, sgn, [wr, wg, wb], id, st);
     if (roof === 1 || roof === 2 || roof === 3) {
       const o = obb(fp);
       // скатная крыша — только над (почти) прямоугольным домом: над Г-образным или неровным контуром
@@ -921,62 +924,206 @@ window.TPM_GEO_WORKER = function () {
       if (4 * Math.PI * Aabs / (P * P) > 0.86) dome(G, cx / n, h, cz / n, Math.sqrt(Aabs / Math.PI) * 0.94, 0.32, [clamp(rr * 0.6 + 70), clamp(rg * 0.6 + 74), clamp(rb * 0.6 + 80)]);
     }
   }
-  // ---------- детализация типовых зданий (ближний план) ----------
-  // Каждое обычное здание карты получает узнаваемые детали по типу:
-  //  • все капитальные дома — тёмный цоколь и карниз-пояс по верху стен;
-  //  • панельные/кирпичные жилые дома (apartments или длинный «пластинчатый» корпус 9–16 м шириной,
-  //    3–16 этажей, как в Чиланзаре и Юнусабаде) — стояки лоджий на длинных фасадах (выступающие
-  //    колонны с поэтажными плитами), козырьки подъездов с дверями;
-  //  • магазины, офисы, общественные здания — витринное остекление первого этажа с козырьком.
-  // Все детали — несколько треугольников на секцию; при отдалении их съедает дальний план.
+  // ---------- типы ташкентской застройки (сверены с фотографиями) ----------
+  // Обычные дома карты получают один из реальных местных типов. Внутри квартала (~420 м) типы
+  // тяготеют к одной серии, как в настоящих массивах; сблокированные секции — всегда один тип (sid).
+  //  loggia — панельный дом со стояками лоджий, часть балконов перекрашена жильцами;
+  //  patch  — четырёх-пятиэтажка с разномастно застеклёнными балконами;
+  //  mosaic — панельный дом с мозаичным торцом (работы братьев Жарских, 1970–80-е);
+  //  panj   — фасад за белой солнцезащитной решёткой-панджарой со стрельчатыми проёмами;
+  //  arch   — жёлтый дом с арочными лоджиями и синими лестничными полосами;
+  //  cube   — «соты» улицы Бабура: эркеры в шахматном порядке, зелёные и кремовые;
+  //  stalin — сталинский дом центра: охра, рустованный низ с арками, белые балконы и карниз;
+  //  new    — новостройки 2015+: четыре варианта (тёмный аттик, терракота, классика, сине-серый);
+  //  tower  — белая башня с гранёными эркерами во всю высоту;
+  //  school, shop, toy (тойхона), house (хавли с крашеными воротами).
+  // Всё строится только на ближнем плане (DETAIL); цвет стен — на всех планах.
   let DETAIL = true;
   const LOGGIA = [[238, 236, 228], [206, 214, 222], [236, 224, 206]]; // светлые лоджии: белые, голубоватые, песочные
-  function facadeDetail(G, fp, n, h, mh, mb, roof, sgn, Aabs, W, kind, id) {
-    if (h < 4.5 || mh > 0.5 || kind === 4 || kind === 7 || kind === 9 || kind === 5 || kind === 8) return;
-    const o = obb(fp); if (!o) return;
-    const rect = Aabs / (o.L * o.Wd) > 0.7;
-    const panel = (kind === 2 || (kind === 0 && h >= 9 && h <= 52 && o.Wd >= 9 && o.Wd <= 20 && o.L / o.Wd > 1.6)) && rect && n <= 16;
-    const shop = (kind === 3 || kind === 6) && h < 40;
-    const plinth = [W[0] * 0.62, W[1] * 0.6, W[2] * 0.58], belt = [clamp(W[0] * 1.08 + 8), clamp(W[1] * 1.08 + 8), clamp(W[2] * 1.08 + 8)];
+  const PATCH = [[240, 238, 232], [226, 212, 182], [150, 186, 200], [168, 188, 150], [166, 118, 88], [206, 208, 208], [214, 176, 128], [118, 142, 164]];
+  const GATES = [[44, 104, 172], [44, 104, 172], [58, 134, 118], [112, 72, 48], [150, 60, 48], [214, 214, 208], [72, 78, 86]];
+  const MOSAIC = [ // фон, лента, узор, акцент
+    [[62, 122, 134], [206, 196, 160], [226, 226, 214], [204, 134, 62]], [[222, 212, 192], [70, 128, 172], [206, 112, 56], [240, 204, 96]],
+    [[52, 92, 142], [218, 188, 112], [178, 78, 56], [236, 230, 212]], [[204, 196, 180], [146, 92, 66], [92, 142, 152], [226, 170, 84]],
+    [[86, 124, 92], [226, 208, 150], [178, 86, 58], [238, 234, 220]]];
+  const STALIN = [[230, 196, 118], [234, 210, 156], [218, 180, 146], [224, 214, 186]];
+  const NEWB = [[236, 236, 232], [212, 210, 204], [228, 214, 186], [158, 176, 198]];
+  const SCHOOL = [[156, 194, 212], [238, 236, 228], [232, 214, 172], [150, 96, 76]];
+  const SIGN = [[206, 58, 48], [38, 112, 184], [236, 184, 48], [46, 142, 92], [226, 118, 40], [122, 62, 134], [40, 46, 56]];
+  function styleOf(fp, n, h, mh, Aabs, kind, id, sid) {
+    if (mh > 0.5 || h < 2.9 || kind === 4 || kind === 7 || kind === 9 || kind === 5 || kind === 8) return null;
+    const o = obb(fp); if (!o) return null;
+    const own = hash(sid, 17), fill = Aabs / (o.L * o.Wd), S = (t, v = own >>> 9, wall = null) => ({ t, v, wall, o, own });
+    if (kind === 6) { const v = own % 4; return h < 26 ? S("school", v, SCHOOL[v]) : S("new", own % 4, NEWB[own % 4]); }
+    if (kind === 3) return h > 34 ? S("new", 3, NEWB[3]) : Aabs > 450 && h < 16 && own % 100 < 30 ? S("toy", own % 3, [[244, 240, 228], [234, 220, 190], [226, 224, 220]][own % 3]) : S("shop");
+    if (kind !== 0 && kind !== 1 && kind !== 2) return S("plain");
+    if (h < 8 || kind === 1) return Aabs < 700 && h < 8 ? S("house") : S("plain");
+    const slab = fill > 0.7 && n <= 16 && o.Wd >= 8.5 && o.Wd <= 20 && o.L / o.Wd > 1.6 && h <= 52;
+    const wx = OX + o.cx, wz = OZ + o.cz, cell = hash(Math.floor(wx / 420) + 500, Math.floor(wz / 420) + 500), centre = Math.hypot(wx, wz) < 3200;
+    const r = (own % 100 < 55 ? cell >>> 7 : own >>> 7) % 100; // чуть больше половины домов — серия своего квартала
+    if (slab) {
+      if (h <= 17.6) {
+        if (centre && h <= 14 && r < 38) return S("stalin", own % 4, STALIN[own % 4]);
+        const t = r < 46 ? "patch" : r < 62 ? "loggia" : r < 73 ? "mosaic" : r < 82 ? "panj" : r < 90 ? "arch" : r < 95 ? "cube" : "new";
+        return S(t, own >>> 9, t === "arch" ? [228, 198, 126] : t === "cube" ? [234, 226, 182] : t === "new" ? NEWB[(own >>> 9) % 4] : null);
+      }
+      const t = r < 24 ? "mosaic" : r < 40 ? "loggia" : r < 55 ? "panj" : r < 68 ? "arch" : r < 73 ? "cube" : "new";
+      return S(t, own >>> 9, t === "arch" ? [228, 198, 126] : t === "cube" ? [234, 226, 182] : t === "new" ? NEWB[(own >>> 9) % 4] : null);
+    }
+    if (h >= 15 && h < 100 && Aabs > 160 && Aabs < 9000) {
+      if (o.L < 48 && fill > 0.6 && h >= 25 && own % 100 < 26) return S("tower", 0, [226, 226, 218]);
+      const v = (own >>> 9) % 4; return S("new", v, NEWB[v]);
+    }
+    if (h < 15 && Aabs > 180 && Aabs < 2500 && fill > 0.6) {
+      if (centre && r < 40) return S("stalin", own % 4, STALIN[own % 4]);
+      if (r > 72) return S("new", 2, NEWB[2]);
+    }
+    return S("plain");
+  }
+  function facadeDetail(G, fp, n, h, mb, sgn, W, id, st) {
+    const o = st.o, t = st.t, own = st.own, v = st.v;
     const floors = Math.max(1, Math.round(h / 3.0)), fh = h / floors;
-    const fc = (pts, col) => face(G, pts.reverse(), col, 255); // обход вершин — лицом наружу
+    const shade = (c, k) => [clamp(c[0] * k), clamp(c[1] * k), clamp(c[2] * k)];
+    const belt = [clamp(W[0] * 1.08 + 8), clamp(W[1] * 1.08 + 8), clamp(W[2] * 1.08 + 8)];
+    const wa = id % 250, GLASS = [96, 108, 120];
+    let gate = -1; // ворота хавли — на одной из длинных стен
+    if (t === "house") {
+      if (own % 100 >= 62) { if (h < 4.5) return; } else { let b = 0; for (let i = 0; i < n; i++) { const j = (i + 1) % n, L = Math.hypot(fp[j * 2] - fp[i * 2], fp[j * 2 + 1] - fp[i * 2 + 1]); const w = L < 5.5 ? 0 : 1 + (hash(own, i) % 100); if (w > b) { b = w; gate = i; } } }
+      if (h < 4.5 && gate < 0) return;
+    }
+    let long = 0; for (let i = 0; i < n; i++) { const j = (i + 1) % n; long = Math.max(long, Math.hypot(fp[j * 2] - fp[i * 2], fp[j * 2 + 1] - fp[i * 2 + 1])); }
+    let entryDone = false;
     for (let i = 0; i < n; i++) {
       const j = (i + 1) % n; let x0 = fp[i * 2], z0 = fp[i * 2 + 1], x1 = fp[j * 2], z1 = fp[j * 2 + 1];
       const L = Math.hypot(x1 - x0, z1 - z0); if (L < 2.5) continue;
       if (sgn < 0) { [x0, x1] = [x1, x0]; [z0, z1] = [z1, z0]; }
       const ux = (x1 - x0) / L, uz = (z1 - z0) / L, nx = uz, nz = -ux; // нормаль наружу
-      const P = (t, d, y) => [x0 + ux * t + nx * d, y, z0 + uz * t + nz * d];
+      const P = (a, d, y) => [x0 + ux * a + nx * d, y, z0 + uz * a + nz * d];
+      const fc = (pts, col) => face(G, pts.reverse(), col, 255); // обход вершин — лицом наружу
+      const Q = (a, b, d, y0, y1, col) => fc([P(a, d, y0), P(b, d, y0), P(b, d, y1), P(a, d, y1)], col);
+      // окно: все вершины ссылаются на одну ячейку оконной сетки шейдера — ночью загорается целиком
+      const lit = (k, f) => [(((k + i * 37) % 900) * 3 + 1.4) * 4, (f * 3.1 + 1.8) * 10];
+      const win = (a, b, d, y0, y1, k, f) => face(G, [P(a, d, y0), P(b, d, y0), P(b, d, y1), P(a, d, y1)].reverse(), GLASS, wa, lit(k, f));
+      const arch = (a, b, d, y0, y1, k, f, point) => { const m = (a + b) / 2, s = (b - a) * (point ? 0.36 : 0.45), q = (b - a) * (point ? 0 : 0.24);
+        face(G, (point ? [P(a, d, y0), P(b, d, y0), P(b, d, y1 - s), P(m, d, y1), P(a, d, y1 - s)] : [P(a, d, y0), P(b, d, y0), P(b, d, y1 - s), P(m + q, d, y1), P(m - q, d, y1), P(a, d, y1 - s)]).reverse(), GLASS, wa, lit(k, f)); };
+      const box = (a, b, d, y0, y1, col) => { const dk = shade(col, 0.72); Q(a, b, d, y0, y1, col); fc([P(a, 0, y0), P(a, d, y0), P(a, d, y1), P(a, 0, y1)], dk); fc([P(b, d, y0), P(b, 0, y0), P(b, 0, y1), P(b, d, y1)], dk); face(G, [P(a, 0, y1), P(b, 0, y1), P(b, d, y1), P(a, d, y1)], col, 255); };
+      // ворота частного дома: крашеные створки в светлой раме
+      if (t === "house") {
+        if (i === gate) { const c = L * (0.3 + (own >>> 5) % 40 / 100), g = GATES[(own >>> 11) % GATES.length], gy = Math.min(2.5, h - 0.4), hw = Math.min(1.5, L * 0.25); Q(c - hw - 0.3, c + hw + 0.3, 0.1, mb, gy + 0.3, belt); Q(c - hw, c + hw, 0.16, 0, gy, g); Q(c - 0.05, c + 0.05, 0.2, 0, gy, shade(g, 0.6)); }
+        if (h < 4.5) continue;
+      }
       // цоколь и карниз
-      fc([P(0, 0.08, mb), P(L, 0.08, mb), P(L, 0.08, Math.min(0.9, h * 0.15)), P(0, 0.08, Math.min(0.9, h * 0.15))], plinth);
-      if (h >= 6) fc([P(0, 0.12, h - 0.45), P(L, 0.12, h - 0.45), P(L, 0.12, h), P(0, 0.12, h)], belt);
-      // длинные фасады панельных домов: лоджии и подъезды
-      const longSide = L > 16;
-      if (panel && longSide) {
-        const step = 6.4, cols = Math.floor((L - 2) / step), c0 = (L - cols * step) / 2, LC = LOGGIA[id % 3], dk = [LC[0] * 0.55, LC[1] * 0.55, LC[2] * 0.58];
-        const front = ((hash(id, i) & 1) === 0); // подъезды — на одной стороне (по хэшу)
-        for (let c = 0; c < cols; c++) {
-          const t = c0 + c * step + step / 2;
-          if (front && c % 4 === 1) continue; // промежуток под подъезд
-          const w = 2.8, d = 1.15, y0 = fh, y1 = h - 0.5;
-          if (y1 - y0 < 2) continue;
-          const a = t - w / 2, b2 = t + w / 2;
-          fc([P(a, d, y0), P(b2, d, y0), P(b2, d, y1), P(a, d, y1)], LC);                 // лицо лоджий
-          fc([P(a, 0, y0), P(a, d, y0), P(a, d, y1), P(a, 0, y1)], dk);                    // боковины
-          fc([P(b2, d, y0), P(b2, 0, y0), P(b2, 0, y1), P(b2, d, y1)], dk);
-          fc([P(a, 0, y1), P(b2, 0, y1), P(b2, d, y1), P(a, d, y1)], LC);                  // верх
-          for (let f = 1; f < floors; f++) { const y = fh * (f + 1) - 1.25; if (y > y1 - 0.6) break;  // остекление лоджии (тёмная лента)
-            fc([P(a + 0.2, d + 0.02, y), P(b2 - 0.2, d + 0.02, y), P(b2 - 0.2, d + 0.02, y + 1.3), P(a + 0.2, d + 0.02, y + 1.3)], [58, 70, 86]); }
+      Q(0, L, 0.08, mb, Math.min(0.9, h * 0.15), t === "stalin" || (t === "school" && v !== 1) ? [142, 84, 72] : [W[0] * 0.62, W[1] * 0.6, W[2] * 0.58]);
+      if (h >= 6 && t !== "stalin") Q(0, L, 0.12, h - 0.45, h, belt);
+      const along = Math.abs(ux * o.ux + uz * o.uz) > 0.7, side = L > 16 && along;
+      const door = (c) => { Q(c - 0.8, c + 0.8, 0.04, 0, 2.3, [92, 70, 54]); fc([P(c - 1.6, 1.6, 2.5), P(c + 1.6, 1.6, 2.5), P(c + 1.6, 1.6, 2.75), P(c - 1.6, 1.6, 2.75)], [130, 130, 126]); face(G, [P(c - 1.6, 0, 2.75), P(c + 1.6, 0, 2.75), P(c + 1.6, 1.6, 2.75), P(c - 1.6, 1.6, 2.75)], [150, 150, 146], 255); };
+      if (t === "loggia" || t === "mosaic") {
+        if (side) { // стояки лоджий, поэтажное остекление, часть парапетов — в цветах жильцов
+          const step = 6.4, cols = Math.floor((L - 2) / step), c0 = (L - cols * step) / 2, LC = LOGGIA[own % 3], front = (hash(own, i) & 1) === 0;
+          for (let c = 0; c < cols; c++) {
+            const m = c0 + c * step + step / 2; if (front && c % 4 === 1) { door(m); continue; }
+            box(m - 1.4, m + 1.4, 1.15, fh, h - 0.5, LC);
+            for (let f = 1; f < floors; f++) { const y = fh * (f + 1) - 1.25, q = hash(own + c * 7, f + i * 13); if (y > h - 1.1) break; win(m - 1.2, m + 1.2, 1.17, y - 0.35, y + 0.95, c, f); if (q % 100 < 26) Q(m - 1.4, m + 1.4, 1.18, y - 1.5, y - 0.45, PATCH[(q >>> 8) % PATCH.length]); }
+          }
+        } else if (t === "mosaic" && !along && L > 7.5 && L < 24 && h > 9) { // мозаичный торец: полотно, лента узора, белые швы панелей
+          const M = MOSAIC[v % MOSAIC.length], m = L / 2, w = Math.min(3.1, L * 0.27), kind2 = (v >>> 4) % 3, y0 = fh * 0.95, top = h - 0.55;
+          Q(0.3, L - 0.3, 0.1, y0, top, M[0]); Q(m - w, m + w, 0.13, y0, top, M[1]);
+          for (let f = 1; f < floors; f++) {
+            const ya = Math.max(y0, fh * f), yb = Math.min(top, fh * (f + 1)), yc = (ya + yb) / 2, r = (yb - ya) * 0.46; if (yb - ya < 1.5) continue;
+            const oct = (R, d, col, sx = 1) => { const p = []; for (let k = 0; k < 8; k++) { const an = (k + 0.5) / 8 * Math.PI * 2; p.push(P(m + Math.cos(an) * R * sx, d, yc + Math.sin(an) * R)); } fc(p, col); };
+            const dia = (cx, R, d, col, sx = 1) => fc([P(cx, d, yc - R), P(cx + R * sx, d, yc), P(cx, d, yc + R), P(cx - R * sx, d, yc)], col);
+            if (kind2 === 0) { dia(m, r, 0.16, M[2], w / r * 0.95); dia(m, r * 0.55, 0.19, M[3]); }
+            else if (kind2 === 1) { if (f % 2) { oct(r, 0.16, M[2]); oct(r * 0.6, 0.19, M[0]); dia(m, r * 0.4, 0.22, M[3]); } else { dia(m - w * 0.5, r * 0.8, 0.16, M[3], 0.6); dia(m + w * 0.5, r * 0.8, 0.16, M[3], 0.6); dia(m, r * 0.5, 0.19, M[2]); } }
+            else { fc([P(m - w * 0.95, 0.16, ya + 0.2), P(m + w * 0.95, 0.16, ya + 0.2), P(m, 0.16, yb - 0.1)], f % 2 ? M[2] : M[3]); dia(m, r * 0.42, 0.19, f % 2 ? M[3] : M[0]); }
+            if (L > 11) { win(L * 0.1, L * 0.1 + 1.1, 0.14, yc - 0.6, yc + 0.6, 0, f); win(L * 0.9 - 1.1, L * 0.9, 0.14, yc - 0.6, yc + 0.6, 1, f); }
+            else { dia((m - w) / 2, r * 0.55, 0.14, M[1], 0.6); dia(L - (m - w) / 2, r * 0.55, 0.14, M[1], 0.6); }
+            Q(0.3, L - 0.3, 0.23, ya - 0.07, ya + 0.07, [238, 234, 224]);
+          }
+          for (const a of [m - w, m + w]) Q(a - 0.07, a + 0.07, 0.23, y0, top, [238, 234, 224]);
         }
-        if (front) for (let c = 1; c < cols; c += 4) { // подъезд: дверь, козырёк на стойках
-          const t = c0 + c * step + step / 2;
-          fc([P(t - 0.8, 0.04, 0), P(t + 0.8, 0.04, 0), P(t + 0.8, 0.04, 2.3), P(t - 0.8, 0.04, 2.3)], [92, 70, 54]);
-          fc([P(t - 1.6, 0, 2.7), P(t + 1.6, 0, 2.7), P(t + 1.6, 1.6, 2.7), P(t - 1.6, 1.6, 2.7)], [150, 150, 146]);
-          fc([P(t - 1.6, 1.6, 2.5), P(t + 1.6, 1.6, 2.5), P(t + 1.6, 1.6, 2.75), P(t - 1.6, 1.6, 2.75)], [130, 130, 126]);
+      } else if (t === "patch") {
+        if (side) { // балконы, застеклённые кто во что горазд
+          const step = 5.8, cols = Math.floor((L - 2) / step), c0 = (L - cols * step) / 2, front = (hash(own, i) & 1) === 0;
+          for (let c = 0; c < cols; c++) {
+            const m = c0 + c * step + step / 2; if (front && c % 4 === 1) { door(m); continue; }
+            for (let f = 1; f < floors; f++) {
+              const q = hash(own + c * 11, f + i * 17), y = fh * f + 0.1, col = PATCH[(q >>> 8) % PATCH.length], d = 0.95 + (q >>> 13) % 3 * 0.18;
+              if (q % 100 < 16) box(m - 1.4, m + 1.4, 0.95, y, y + 0.95, belt); // открытый балкон
+              else { box(m - 1.4, m + 1.4, d, y, y + 2.4, col); win(m - 1.25, m + 1.25, d + 0.03, y + 1.0, y + 2.15, c, f); }
+            }
+          }
         }
-      } else if (shop && L > 8) { // витрины и козырёк первого этажа
-        const y1 = Math.min(3.6, h * 0.45);
-        fc([P(0.6, 0.05, 0.5), P(L - 0.6, 0.05, 0.5), P(L - 0.6, 0.05, y1), P(0.6, 0.05, y1)], [54, 66, 80]);
-        fc([P(0.3, 0, y1 + 0.1), P(L - 0.3, 0, y1 + 0.1), P(L - 0.3, 0.9, y1 + 0.1), P(0.3, 0.9, y1 + 0.1)], belt);
+      } else if (t === "panj") {
+        if (side) { // решётка-панджара: белый экран со стрельчатыми проёмами
+          const bay = (L / 3.3) * floors > 210 ? 4.4 : 3.3, cols = Math.max(1, Math.floor((L - 1.2) / bay)), c0 = (L - cols * bay) / 2, C = v % 3 === 0 ? [232, 222, 200] : [240, 240, 236];
+          box(0.4, L - 0.4, 0.95, fh, h - 0.2, C);
+          for (let c = 0; c < cols; c++) for (let f = 1; f < floors; f++) { const a = c0 + c * bay; arch(a + bay * 0.22, a + bay * 0.78, 0.98, fh * f + 0.4, fh * (f + 1) - 0.2, c, f, true); }
+          for (let f = 2; f < floors; f += 1) Q(0.4, L - 0.4, 1.05, fh * f - 0.06, fh * f + 0.18, shade(C, 0.86));
+        }
+      } else if (t === "arch") {
+        if (side) { // арочные лоджии через этаж со щелевыми решётками, синие лестничные полосы
+          const bay = 3.7, cols = Math.max(1, Math.floor((L - 1) / bay)), c0 = (L - cols * bay) / 2;
+          for (let c = 0; c < cols; c++) {
+            const a = c0 + c * bay;
+            if (c % 5 === 2) { Q(a + 0.2, a + bay - 0.2, 0.3, fh * 0.9, h - 0.5, [92, 128, 166]); for (let f = 1; f < floors; f++) win(a + 1.1, a + bay - 1.1, 0.33, fh * f + 0.9, fh * f + 2.1, c, f); door(a + bay / 2); continue; }
+            Q(a + 0.12, a + bay - 0.12, 0.42, fh, h - 0.6, belt);
+            for (let f = 1; f < floors; f++) { const y = fh * f;
+              if ((c + f) % 2) arch(a + 0.5, a + bay - 0.5, 0.46, y + 1.0, y + fh - 0.25, c, f, false);
+              else { win(a + 0.5, a + bay / 2 - 0.2, 0.46, y + 1.0, y + fh - 0.45, c, f); win(a + bay / 2 + 0.2, a + bay - 0.5, 0.46, y + 1.0, y + fh - 0.45, c, f); }
+              Q(a + 0.4, a + bay - 0.4, 0.47, y + 0.35, y + 0.75, shade(W, 0.78)); }
+          }
+        }
+      } else if (t === "cube") {
+        if (side) { // эркеры в шахматном порядке
+          const bay = (L / 3.4) * floors > 170 ? 4.4 : 3.4, cols = Math.max(1, Math.floor((L - 1) / bay)), c0 = (L - cols * bay) / 2;
+          for (let c = 0; c < cols; c++) for (let f = 1; f < floors; f++) if ((c + f) % 2) { const a = c0 + c * bay, y = fh * f; box(a + 0.1, a + bay - 0.1, 1.25, y, y + fh - 0.15, ((c >> 1) + f) % 3 === 0 ? [122, 150, 98] : f % 2 ? [240, 232, 190] : [216, 210, 160]); win(a + 0.8, a + bay - 0.8, 1.28, y + 0.85, y + fh - 0.6, c, f); }
+        }
+      } else if (t === "stalin") {
+        const WH = [244, 240, 228], gy = Math.min(3.8, h * 0.36);
+        if (h > 7) { box(-0.1, L + 0.1, 0.55, h - 0.5, h + 0.15, WH); Q(0, L, 0.14, h - 1.0, h - 0.5, belt); }
+        Q(0, L, 0.1, 0.9, gy, shade(W, 0.84)); Q(0, L, 0.22, gy, gy + 0.35, WH);
+        if (L > 7) { const bay = 4.3, cols = Math.max(1, Math.floor((L - 1) / bay)), c0 = (L - cols * bay) / 2;
+          for (let c = 0; c < cols; c++) { const m = c0 + (c + 0.5) * bay; arch(m - 1.0, m + 1.0, 0.14, 0.95, gy - 0.35, c, 0, false);
+            if (c % 2 === 0) Q(m - bay / 2 - 0.22, m - bay / 2 + 0.22, 0.16, gy + 0.35, h - 1.0, WH);
+            if (c % 3 === 1 && L > 14) for (let f = 1; f < floors; f++) if (fh * f > gy - 0.5 && fh * f < h - 2.6) box(m - 1.25, m + 1.25, 0.85, fh * f + 0.35, fh * f + 1.2, WH); } }
+      } else if (t === "new") {
+        const DK = [58, 60, 68], TC = [172, 104, 78], WH = [242, 240, 234], accent = v % 4 === 1 ? TC : v % 4 === 3 ? [70, 92, 126] : DK, k = v % 4;
+        // стилобат с витринами
+        Q(0, L, 0.14, mb, 4.0, k === 2 ? [186, 168, 138] : k === 3 ? [84, 92, 108] : [104, 100, 98]);
+        if (L > 6) { const sc = Math.max(1, Math.floor((L - 1) / 4.6)), sw = (L - 1) / sc; for (let c = 0; c < sc; c++) win(0.5 + c * sw + 0.4, 0.5 + (c + 1) * sw - 0.4, 0.18, 0.5, 3.2, c, 0); }
+        if (h > 12) { const ty = h - fh * (k === 1 ? 2 : 1); // аттик другого цвета, у классики — карниз
+          if (k === 2) { box(-0.1, L + 0.1, 0.6, h - 0.55, h + 0.1, WH); Q(0, L, 0.2, 4.0, 4.4, WH); Q(0, L, 0.2, ty - 0.25, ty + 0.1, WH); }
+          else { Q(0, L, 0.15, ty, h, accent); if (L > 5) { const sc = Math.max(1, Math.floor((L - 1) / 3.4)), sw = (L - 1) / sc; for (let c = 0; c < sc; c++) for (let q = 0; q < (k === 1 ? 2 : 1); q++) win(0.5 + c * sw + 0.7, 0.5 + (c + 1) * sw - 0.7, 0.18, ty + q * fh + 0.6, ty + (q + 1) * fh - 0.7, c, floors - 1 - q); } }
+          if (L > 6.5) { const step = k === 2 ? 6.6 : 7.4, sc = Math.max(1, Math.floor((L - 1) / step)), c0 = (L - sc * step) / 2;
+            for (let c = 0; c < sc; c++) { const m = c0 + (c + 0.5) * step;
+              if (k === 3) box(m - 1.9, m + 1.9, 0.9, 4.3, ty, [196, 208, 222]); else if (k === 2) Q(m - 2.0, m + 2.0, 0.12, 4.4, ty - 0.25, belt); else box(m - 1.5, m + 1.5, 0.75, 4.3, ty, accent);
+              for (let f = Math.ceil(4.3 / fh); f * fh < ty - 1.5; f++) { const y = f * fh, d = k === 3 ? 0.93 : k === 2 ? 0.16 : 0.78, hw = k === 3 ? 1.75 : 1.2; win(m - hw, m + hw, d, y + 0.55, Math.min(ty - 0.15, y + fh - 0.45), c, f);
+                if (k === 2 && (c + f) % 2 === 0) Q(m - 1.5, m + 1.5, 0.5, y + 0.3, y + 1.15, [48, 46, 46]); if (k === 3) Q(m - 1.95, m + 1.95, 1.0, y - 0.05, y + 0.32, WH); } } } }
+      } else if (t === "tower") {
+        const step = 5.6, sc = Math.floor((L - 1) / step), c0 = (L - sc * step) / 2, C = [244, 244, 238], D = shade(C, 0.8); // гранёные эркеры
+        for (let c = 0; c < sc; c++) { const m = c0 + (c + 0.5) * step, a = m - 2.0, b = m + 2.0, y0 = fh, y1 = h + 0.9 + (c % 2) * 1.5;
+          Q(m - 1.0, m + 1.0, 1.5, y0, y1, C); fc([P(a, 0, y0), P(m - 1.0, 1.5, y0), P(m - 1.0, 1.5, y1), P(a, 0, y1)], D); fc([P(m + 1.0, 1.5, y0), P(b, 0, y0), P(b, 0, y1), P(m + 1.0, 1.5, y1)], D);
+          face(G, [P(a, 0, y1), P(b, 0, y1), P(m + 1.0, 1.5, y1), P(m - 1.0, 1.5, y1)], C, 255);
+          for (let f = 1; f < floors; f++) win(m - 0.8, m + 0.8, 1.53, fh * f + 0.9, fh * f + 2.2, c, f); }
+      } else if (t === "school") {
+        if (L > 10) { const step = 6.2, sc = Math.floor((L - 1) / step), c0 = (L - sc * step) / 2;
+          for (let c = 0; c < sc; c++) for (let f = 0; f < floors; f++) { const a = c0 + c * step, y = fh * f + 0.3;
+            if (v === 1) { if ((c + f) % 2) Q(a, a + 1.6, 0.1, y, y + fh - 0.3, [242, 196, 44]); } // современная школа: жёлтые панели вразбежку
+            else if (f === 0) Q(a - 0.2, a + 0.25, 0.22, 0.9, h - 0.45, v === 3 ? [232, 226, 214] : [246, 244, 238]); }
+          if (v === 0) for (let f = 1; f < floors; f++) Q(0, L, 0.14, fh * f - 0.2, fh * f + 0.1, [244, 244, 240]); }
+        if (!entryDone && L > long - 0.6 && L > 12) { entryDone = true; const m = L / 2, WH = [246, 244, 238]; // входной портик
+          face(G, [P(m - 5, 0, 3.7), P(m + 5, 0, 3.7), P(m + 5, 3, 3.7), P(m - 5, 3, 3.7)], WH, 255); Q(m - 5, m + 5, 3, 3.1, 3.7, v === 1 ? [242, 196, 44] : [44, 92, 160]);
+          for (const a of [-4.7, -1.6, 1.6, 4.7]) Q(m + a - 0.2, m + a + 0.2, 2.9, 0, 3.1, WH); win(m - 1.5, m + 1.5, 0.12, 0.1, 2.6, 0, 0); }
+      } else if (t === "shop" && L > 6) { // витрины, козырёк и цветная вывеска
+        const y1 = Math.min(3.4, h * 0.45), sg = SIGN[(own >>> 6) % SIGN.length], sc = Math.max(1, Math.floor((L - 1) / 4.4)), sw = (L - 1) / sc;
+        for (let c = 0; c < sc; c++) win(0.5 + c * sw + 0.25, 0.5 + (c + 1) * sw - 0.25, 0.1, 0.4, y1, c, 0);
+        if (h > y1 + 1.3) box(0.3, L - 0.3, 0.7, y1 + 0.15, y1 + 1.05, own % 3 && L < 26 ? sg : belt);
+        if (own % 3 && L >= 26) for (let c = 0; c < sc; c += 2) Q(0.5 + c * sw + 0.3, 0.5 + (c + 1) * sw - 0.3, 0.74, y1 + 0.2, y1 + 1.0, SIGN[hash(own, c) % SIGN.length]);
+        if (own % 5 === 0 && h > 7) for (let a = 2; a < L - 2; a += 5.2) Q(a, a + 1.5, 0.12, y1 + 1.1, h - 0.5, [62, 66, 74]); // композитные вставки
+      } else if (t === "toy" && L > 8) { // тойхона: высокие арочные окна, белые колонны, тяжёлый карниз
+        const WH = [250, 247, 238], bay = 4.8, sc = Math.max(1, Math.floor((L - 1) / bay)), c0 = (L - sc * bay) / 2;
+        box(-0.1, L + 0.1, 0.8, h - 1.0, h + 0.3, WH);
+        for (let c = 0; c < sc; c++) { const m = c0 + (c + 0.5) * bay; arch(m - 1.35, m + 1.35, 0.14, 0.8, h - 1.9, c, 1, false); box(m - bay / 2 - 0.3, m - bay / 2 + 0.3, 0.6, 0, h - 1.0, WH); }
       }
     }
   }
@@ -1361,16 +1508,16 @@ window.TPM_GEO_WORKER = function () {
           }
         }
         for (let f = 0; f < n; f++) {
-          const { h, mh, roof, rh, wall, rc, kind, fp } = BL[f];
+          const { h, mh, roof, rh, wall, rc, kind, fp, sid = f } = BL[f];
           const id = hash(f, fp.length) % 1000;
           if (far) {
             // дальний план: 3D остаются только заметные по высоте здания, остальные — в текстуре
             const tall = h >= msg.tallH || roof === 7 || roof === 4 || roof === 5;
             rB.push([fp, h + (roof && roof < 4 ? rh * 0.5 : 0), rc, tall]);
-            if (tall) { bld.off = centerH(fp); building(bld, fp, h, mh, roof, rh, wall, rc, kind, id); bld.off = null; }
+            if (tall) { bld.off = centerH(fp); building(bld, fp, h, mh, roof, rh, wall, rc, kind, id, sid); bld.off = null; }
             continue;
           }
-          bld.off = centerH(fp); building(bld, fp, h, mh, roof, rh, wall, rc, kind, id); bld.off = null;
+          bld.off = centerH(fp); building(bld, fp, h, mh, roof, rh, wall, rc, kind, id, sid); bld.off = null;
         }
       } else if (tag === 4) {
         const n = vr(), tr = new Float32Array(n * 3); let x = 0, y = 0;
